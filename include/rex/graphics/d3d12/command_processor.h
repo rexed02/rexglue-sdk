@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -211,6 +212,26 @@ class D3D12CommandProcessor : public CommandProcessor {
                  uint32_t frontbuffer_height) override;
 
   void OnPrimaryBufferEnd() override;
+  void OnWaitTick() override;
+
+ public:
+  // GPU time per kind of work (d3d12_gpu_time_log): a timestamp query is
+  // written whenever the kind of work recorded into the submission changes.
+  enum class GpuTimeCategory : uint8_t {
+    kOther,
+    kDraws,
+    kTessellatedDraws,
+    kMemexportDraws,
+    kRenderTargetUpdate,
+    kTextureLoads,
+    kUploads,
+    kResolves,
+    kSwap,
+    kCount,
+  };
+  void MarkGpuTime(GpuTimeCategory category);
+
+ protected:
 
   Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                      const uint32_t* host_address, uint32_t dword_count) override;
@@ -404,11 +425,17 @@ class D3D12CommandProcessor : public CommandProcessor {
 
   bool InitializeOcclusionQueryResources();
   void ShutdownOcclusionQueryResources();
-  bool BeginGuestOcclusionQuery(uint32_t sample_count_address);
-  bool EndGuestOcclusionQuery(uint32_t sample_count_address,
-                              xenos::xe_gpu_depth_sample_counts* sample_counts);
   bool AcquireOcclusionQueryIndex(uint32_t& host_index_out);
   void DisableHostOcclusionQueries();
+  // Writes the results of the queries whose submissions have completed to the
+  // guest's end structures. Never waits for the GPU.
+  void DeliverCompletedOcclusionQueries();
+  bool InitializeGpuTimeResources();
+  void ShutdownGpuTimeResources();
+  void GpuTimeBeginSubmission();
+  void GpuTimeEndSubmission();
+  void GpuTimeCollect();
+  void GpuTimeReportFrame();
   uint64_t NormalizeOcclusionSamples(uint64_t samples) const;
   void WriteGuestOcclusionResult(xenos::xe_gpu_depth_sample_counts* sample_counts,
                                  uint64_t samples);
@@ -678,11 +705,93 @@ class D3D12CommandProcessor : public CommandProcessor {
   uint64_t* occlusion_query_readback_mapping_ = nullptr;
   uint32_t occlusion_query_cursor_ = 0;
   bool occlusion_query_resources_available_ = false;
+  // Xbox 360 Direct3D issues a query as two ZPASS_DONE events with different
+  // sample count addresses (begin and end), so the query is tracked by its
+  // host index, not by the guest address.
   struct ActiveOcclusionQuery {
-    uint32_t sample_count_address = 0;
     uint32_t host_index = UINT32_MAX;
+    // False when the host query couldn't be kept (no query, or the submission
+    // ended before the guest's end): the end reports the object as visible.
+    bool measurable = false;
     bool valid = false;
   } active_occlusion_query_;
+  struct PendingOcclusionQuery {
+    uint32_t end_address;
+    uint32_t host_index;
+    uint64_t submission;
+  };
+  std::deque<PendingOcclusionQuery> occlusion_queries_pending_;
+
+  static constexpr uint32_t kGpuTimeSlotsPerBlock = 16384;
+  static constexpr uint32_t kGpuTimeBlocks = 8;
+  Microsoft::WRL::ComPtr<ID3D12QueryHeap> gpu_time_heap_;
+  Microsoft::WRL::ComPtr<ID3D12Resource> gpu_time_readback_;
+  uint64_t* gpu_time_mapping_ = nullptr;
+  uint64_t gpu_time_frequency_ = 0;
+  bool gpu_time_init_attempted_ = false;
+  // Timing the open submission, into gpu_time_block_.
+  bool gpu_time_active_ = false;
+  uint32_t gpu_time_block_ = 0;
+  uint32_t gpu_time_next_block_ = 0;
+  uint32_t gpu_time_used_ = 0;
+  GpuTimeCategory gpu_time_current_ = GpuTimeCategory::kOther;
+  std::vector<uint8_t> gpu_time_block_categories_[kGpuTimeBlocks];
+  uint32_t gpu_time_block_count_[kGpuTimeBlocks] = {};
+  uint64_t gpu_time_block_submission_[kGpuTimeBlocks] = {};
+  bool gpu_time_block_pending_[kGpuTimeBlocks] = {};
+  double gpu_time_ms_[size_t(GpuTimeCategory::kCount)] = {};
+  uint64_t gpu_time_frames_ = 0;
+  uint64_t gpu_time_draws_ = 0;
+  uint64_t gpu_time_resolves_ = 0;
+  uint64_t gpu_time_memexport_skipped_ = 0;
+  // Frame latency: (submission, VdSwap time) per frame, until the GPU is done.
+  struct LatencyFrame {
+    uint64_t submission;
+    uint64_t vdswap_us;
+  };
+  std::deque<LatencyFrame> latency_frames_;
+  double latency_cp_sum_ms_ = 0.0, latency_cp_max_ms_ = 0.0;
+  double latency_gpu_sum_ms_ = 0.0, latency_gpu_max_ms_ = 0.0;
+  uint64_t latency_cp_count_ = 0, latency_gpu_count_ = 0;
+  // [cp-frame]: host time (microseconds) spent per kind of work in the current
+  // command processor frame, for logging slow frames.
+  enum CpFrameTimer : uint32_t {
+    kCpPipelineConfigure,
+    kCpPipelineWait,
+    kCpTextures,
+    kCpRenderTargets,
+    kCpResolves,
+    kCpFrameQueueWait,
+    kCpSwap,
+    kCpDrawTotal,
+    kCpTimerCount,
+  };
+  uint64_t cp_frame_us_[kCpTimerCount] = {};
+  uint32_t cp_frame_pipeline_waits_ = 0;
+  uint32_t cp_frame_draws_ = 0;
+  uint32_t cp_frame_resolves_ = 0;
+  uint64_t cp_frame_last_swap_us_ = 0;
+  static uint64_t CpNowUs() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+  }
+  // Adds the time until the end of the scope to cp_frame_us_[timer] (only while
+  // the GPU time log is on).
+  struct CpScopedTimer {
+    uint64_t* accumulator;
+    uint64_t start;
+    CpScopedTimer(D3D12CommandProcessor& cp, CpFrameTimer timer)
+        : accumulator(cp.gpu_time_mapping_ ? &cp.cp_frame_us_[timer] : nullptr),
+          start(accumulator ? CpNowUs() : 0) {}
+    ~CpScopedTimer() {
+      if (accumulator) {
+        *accumulator += CpNowUs() - start;
+      }
+    }
+  };
+  uint64_t gpu_time_slot_overflows_ = 0;
+  std::chrono::steady_clock::time_point gpu_time_report_start_{};
   struct VertexBufferState {
     uint32_t address = UINT32_MAX;
     uint32_t size = UINT32_MAX;

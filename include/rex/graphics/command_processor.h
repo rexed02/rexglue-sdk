@@ -170,6 +170,11 @@ class CommandProcessor {
   virtual void MakeCoherent();
   virtual void PrepareForWait();
   virtual void ReturnFromWait();
+  // Called about every 5 ms while the worker waits for more commands.
+  virtual void OnWaitTick() {}
+  // Host time (steady_clock microseconds) of the VdSwap whose XE_SWAP is being
+  // processed, 0 if unknown. Set right before IssueSwap.
+  uint64_t last_swap_guest_time_us_ = 0;
 
   uint32_t ExecutePrimaryBuffer(uint32_t start_index, uint32_t end_index);
   virtual void OnPrimaryBufferEnd() {}

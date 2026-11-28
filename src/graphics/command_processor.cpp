@@ -46,6 +46,26 @@ REXCVAR_DEFINE_INT32(frame_limit, 0, "GPU",
     .range(0, 240)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(frame_limit_at_vdswap, false, "GPU",
+                    "Apply frame_limit (and frame_limit_vblank_sync) on the game thread when it\n"
+                    "presents (VdSwap) instead of on the GPU command thread, so the game doesn't\n"
+                    "run frames ahead of the emulated GPU: less input lag.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(frame_limit_vblank_sync, false, "GPU",
+                    "Pace frame_limit swaps to the display's real vertical blank instead of a\n"
+                    "software clock, so swaps stay phase-locked to the monitor refresh (no\n"
+                    "periodic doubled/skipped frames from clock drift). Use with frame_limit =\n"
+                    "the monitor refresh rate and host_frame_limit = 0.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(frame_limit_vblank_offset_ms, 0, "GPU",
+                     "With frame_limit_vblank_sync: release each swap this many ms after the\n"
+                     "vblank, so the present lands mid-refresh instead of on the compositor\n"
+                     "latch edge (where frames are sometimes taken a refresh late).")
+    .range(0, 16)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(clear_memory_page_state, true, "GPU",
                     "Refresh page-valid state from GPU-written memory at frame end. "
                     "Disable for minor CPU overhead reduction, but may break memory coherency.")
@@ -351,6 +371,7 @@ void CommandProcessor::WorkerThreadMain() {
           const int wait_time_ms = 5;
           rex::thread::Wait(write_ptr_index_event_.get(), true,
                             std::chrono::milliseconds(wait_time_ms));
+          OnWaitTick();
         }
 
         rex::thread::MaybeYield();
@@ -1066,7 +1087,11 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
                                                   uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
 
-  frame_limiter_.Pace(REXCVAR_GET(frame_limit));
+  // With frame_limit_at_vdswap the game thread is paced in VdSwap instead.
+  if (!REXCVAR_GET(frame_limit_at_vdswap)) {
+    frame_limiter_.Pace(REXCVAR_GET(frame_limit), REXCVAR_GET(frame_limit_vblank_sync),
+                        REXCVAR_GET(frame_limit_vblank_offset_ms));
+  }
 
   // The small guest FPS readout also works in Release, where the full
   // profiling macros compile out. Shared runtime counters feed the F3 UI.
@@ -1089,7 +1114,15 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   uint32_t frontbuffer_ptr = reader->ReadAndSwap<uint32_t>();
   uint32_t frontbuffer_width = reader->ReadAndSwap<uint32_t>();
   uint32_t frontbuffer_height = reader->ReadAndSwap<uint32_t>();
-  reader->AdvanceRead((count - 4) * sizeof(uint32_t));
+  last_swap_guest_time_us_ = 0;
+  if (count >= 6) {
+    uint64_t lo = reader->ReadAndSwap<uint32_t>();
+    uint64_t hi = reader->ReadAndSwap<uint32_t>();
+    last_swap_guest_time_us_ = lo | (hi << 32);
+    reader->AdvanceRead((count - 6) * sizeof(uint32_t));
+  } else {
+    reader->AdvanceRead((count - 4) * sizeof(uint32_t));
+  }
 
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
 

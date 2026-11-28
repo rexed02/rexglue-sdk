@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <filesystem>
+#include <cstdio>
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -40,6 +42,43 @@ class D3D12CommandProcessor;
 
 class D3D12RenderTargetCache final : public RenderTargetCache {
  public:
+  // Render target transfer statistics for the GPU time log (command
+  // processor thread only): kept transfers by kind, skipped ones, tiles.
+  uint64_t stat_transfers_4x_ = 0;
+  uint64_t stat_transfers_mismatch_ = 0;
+  uint64_t stat_transfers_same_ = 0;
+  uint64_t stat_transfers_skipped_ = 0;
+  uint64_t stat_transfers_to_depth_ = 0;
+  uint64_t stat_transfer_tiles_ = 0;
+  uint64_t stat_clears_forwarded_ = 0;
+  // Created internal pipelines and render targets (count, microseconds), for
+  // [cp-frame]; reset by the command processor.
+  uint64_t stat_pipelines_created_ = 0;
+  uint64_t stat_pipelines_created_us_ = 0;
+  uint64_t stat_render_targets_created_ = 0;
+  uint64_t stat_render_targets_created_us_ = 0;
+
+  // rt_pipeline_prewarm: loads the recorded internal pipelines from
+  // <storage_dir>/<title id>.rtp.d3d12.bin, creates them, and keeps the file
+  // open to record new ones. Command processor thread.
+  void InitializeInternalPipelineStorage(const std::filesystem::path& storage_dir,
+                                         uint32_t title_id);
+  void ShutdownInternalPipelineStorage();
+  // Resolve classification for a direct-to-texture port (per resolve that
+  // copies): 0 total, 1 color 8888 source, 2 2:10:10:10 float source, 3 depth
+  // source, 4 other color source, 5 8888 -> 8888 without red/blue swap, 6 with
+  // swap, 7 of the 8888 -> 8888, one render target holds the whole source,
+  // 8 ... and a texture exists at the destination, 9 source MSAA > 1x.
+  uint64_t stat_resolves_[10] = {};
+
+  // A Direct3D 9 clear drawn through a 4x view of EDRAM (edram_forward_4x_clears):
+  // applies it straight to the render targets holding that memory. Returns
+  // true if the draw is done (then it must not be drawn).
+  bool TryForwardClearThrough4xView(const memory::Memory& memory, const Shader& vertex_shader,
+                                    const Shader* pixel_shader,
+                                    reg::RB_DEPTHCONTROL normalized_depth_control,
+                                    uint32_t normalized_color_mask);
+
   void SetDepthOverwrittenByNextUpdate(bool overwritten) {
     depth_overwritten_by_next_update_ = overwritten;
   }
@@ -115,6 +154,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   }
 
   RenderTarget* CreateRenderTarget(RenderTargetKey key) override;
+  RenderTarget* CreateRenderTargetImpl(RenderTargetKey key);
 
   bool IsHostDepthEncodingDifferent(xenos::DepthRenderTargetFormat format) const override;
 
@@ -616,6 +656,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   //   depending on whether they have one bit set, from 1 << 0 to 1 << 7.
   // - Null if failed to create.
   ID3D12PipelineState* const* GetOrCreateTransferPipelines(TransferShaderKey key);
+  ID3D12PipelineState* const* GetOrCreateTransferPipelinesImpl(TransferShaderKey key);
 
   static TransferMode GetTransferMode(bool dest_is_stencil_bit, bool dest_is_depth,
                                       bool source_is_depth, bool source_has_host_depth) {
@@ -650,7 +691,19 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   void SetCommandListRenderTargets(RenderTarget* const* depth_and_color_render_targets);
 
   ID3D12PipelineState* GetOrCreateDumpPipeline(DumpPipelineKey key);
+  ID3D12PipelineState* GetOrCreateDumpPipelineImpl(DumpPipelineKey key);
   ID3D12PipelineState* GetOrCreateDirectResolvePipeline(DirectResolvePipelineKey key);
+  ID3D12PipelineState* GetOrCreateDirectResolvePipelineImpl(DirectResolvePipelineKey key);
+  // rt_pipeline_prewarm: internal pipeline keys persisted between sessions.
+  enum class InternalPipelineType : uint32_t {
+    kTransfer = 1,
+    kDump = 2,
+    kDirectResolve = 3,
+    kRenderTarget = 4,
+  };
+  void RecordInternalPipeline(InternalPipelineType type, uint64_t key);
+  std::FILE* internal_pipeline_storage_file_ = nullptr;
+  bool internal_pipelines_prewarming_ = false;
   bool TryResolveCopyDirectly(const draw_util::ResolveInfo& resolve_info,
                               draw_util::ResolveCopyShaderIndex copy_shader,
                               bool draw_resolution_scaled);

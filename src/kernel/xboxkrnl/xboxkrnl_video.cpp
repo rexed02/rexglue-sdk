@@ -12,6 +12,8 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <rex/graphics/frame_limiter.h>
+#include <chrono>
 #include <algorithm>
 #include <atomic>
 #include <string>
@@ -416,6 +418,11 @@ u32 VdRetrainEDRAM_entry(u32 unk0, u32 unk1, u32 unk2, u32 unk3, u32 unk4, u32 u
   return 0;
 }
 
+
+
+// Host time when the game thread returned from the last VdSwap (frame start).
+static uint64_t vdswap_frame_start_us = 0;
+
 void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
                   mapped_void fetch_ptr,       // frontbuffer Direct3D 9 texture header fetch
                   mapped_void unk2,            // system writeback ptr
@@ -487,17 +494,44 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
   dwords[offset++] = gpu_fetch.dword_4;
   dwords[offset++] = gpu_fetch.dword_5;
 
-  dwords[offset++] = xenos::MakePacketType3(xenos::PM4_XE_SWAP, 4);
+  dwords[offset++] = xenos::MakePacketType3(xenos::PM4_XE_SWAP, 6);
   dwords[offset++] = rex::graphics::xenos::kSwapSignature;
   dwords[offset++] = frontbuffer_physical_address;
 
   dwords[offset++] = *width;
   dwords[offset++] = *height;
+  // Host time of this VdSwap (steady_clock microseconds), for measuring how far
+  // the emulated GPU and the host GPU run behind the game.
+  {
+    // The start of this frame on the game thread (when the previous VdSwap
+    // returned, so when the game began reading input for this frame).
+    const uint64_t swap_time_us =
+        vdswap_frame_start_us
+            ? vdswap_frame_start_us
+            : uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count());
+    dwords[offset++] = uint32_t(swap_time_us);
+    dwords[offset++] = uint32_t(swap_time_us >> 32);
+  }
 
   // Fill the rest of the buffer with NOP packets.
   for (uint32_t i = offset; i < 64; i++) {
     dwords[i] = xenos::MakePacketType2();
   }
+
+  // frame_limit_at_vdswap: the game thread waits here (after its frame is
+  // queued) for the next frame slot, so it starts the next frame - reading the
+  // controller - right after the vblank instead of frames ahead of the GPU.
+  if (rex::cvar::Query<bool>("frame_limit_at_vdswap")) {
+    static rex::graphics::FrameLimiter vdswap_limiter;
+    vdswap_limiter.Pace(rex::cvar::Query<int32_t>("frame_limit"),
+                        rex::cvar::Query<bool>("frame_limit_vblank_sync"),
+                        rex::cvar::Query<int32_t>("frame_limit_vblank_offset_ms"));
+  }
+  vdswap_frame_start_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count());
 }
 
 void RegisterVideoExports(rex::runtime::ExportResolver* export_resolver,

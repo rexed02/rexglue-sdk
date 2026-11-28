@@ -238,6 +238,12 @@ class TextureCache {
 
     void LogAction(const char* action) const;
 
+    // Shared memory content fingerprints of the base and mip data the texture
+    // was last loaded from (0 = unknown). A reload of data whose fingerprint is
+    // unchanged is skipped. Command processor thread only.
+    uint64_t base_content_hash_ = 0;
+    uint64_t mips_content_hash_ = 0;
+
    protected:
     // If track_usage is false, the texture won't be added to the LRU list.
     explicit Texture(TextureCache& texture_cache, const TextureKey& key, bool track_usage = true);
@@ -477,6 +483,26 @@ class TextureCache {
 
   const RegisterFile& register_file() const { return register_file_; }
   SharedMemory& shared_memory() const { return shared_memory_; }
+
+ public:
+  // Texture load statistics for the GPU time log (command processor thread).
+  uint64_t texture_loads_ = 0;
+  uint64_t texture_loads_skipped_ = 0;
+  // Diagnostic: number of 2D tiled textures whose base level starts at the page,
+  // in the format (resolve destinations a direct resolve could write to).
+  uint32_t CountTexturesAtBasePage(uint32_t page, xenos::TextureFormat format) const {
+    uint32_t count = 0;
+    for (const auto& entry : textures_) {
+      const TextureKey& key = entry.first;
+      if (key.base_page == page && key.format == format && key.tiled &&
+          key.dimension == xenos::DataDimension::k2DOrStacked) {
+        ++count;
+      }
+    }
+    return count;
+  }
+
+ protected:
 
   // May be called for purposes like clearing the cache, as well as in the
   // destructor of the implementation if textures, for instance, have references

@@ -548,6 +548,31 @@ class RenderTargetCache {
   // EDRAM memory are committed with a memory barrier.
   void PixelShaderInterlockFullEdramBarrierPlaced();
 
+  // Direct3D 9 on the Xbox 360 clears a surface by drawing a rectangle through
+  // a 4x multisampled view of the same EDRAM memory. Finds the host render
+  // target that owns the memory under such a view and lays it out the same way
+  // apart from the sample count, so the clear can be applied to it directly
+  // (port from rexglue-sdk PR #34; see the Vulkan render target cache there).
+  bool FindClearThrough4xViewTarget(uint32_t view_base_tiles, uint32_t view_pitch_tiles,
+                                    uint32_t left, uint32_t top, uint32_t right, uint32_t bottom,
+                                    RenderTargetKey& target_key_out,
+                                    Transfer::Rectangle& rectangle_out,
+                                    bool fallback_is_depth = false,
+                                    int32_t fallback_format = -1) const;
+  // Makes the render target the owner of the rectangle's tiles ahead of
+  // clearing it. Returns the render target, or nullptr if it doesn't exist.
+  RenderTarget* TakeOwnershipForClear(RenderTargetKey target_key,
+                                      const Transfer::Rectangle& rectangle,
+                                      std::vector<Transfer>& transfers_out);
+  // The format in the key of the render target used for a guest color format.
+  xenos::ColorRenderTargetFormat GetColorKeyFormat(xenos::ColorRenderTargetFormat format) const {
+    return GetColorResourceFormat(format);
+  }
+  // Creates the render target ahead of its first use (rt_pipeline_prewarm).
+  RenderTarget* GetOrCreateRenderTargetForPrewarm(RenderTargetKey key) {
+    return GetOrCreateRenderTarget(key);
+  }
+
  private:
   const RegisterFile& register_file_;
   uint32_t draw_resolution_scale_x_;

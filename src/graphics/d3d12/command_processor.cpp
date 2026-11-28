@@ -34,6 +34,19 @@
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_util.h>
 
+REXCVAR_DEFINE_BOOL(memexport_skip_cpu_computed, false, "GPU/D3D12",
+                    "Don't run memexport-only draws whose whole output the CPU has already "
+                    "written to guest memory (Fable II's terrain tessellation and skinning "
+                    "with terrain_tess_cpu / skinning_cpu); the draws reading that output "
+                    "upload it from guest memory instead.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(d3d12_gpu_time_log, false, "GPU/D3D12",
+                    "Log the GPU time per frame split by kind of work (draws, render "
+                    "target updates, resolves, texture loads, uploads) every 5 s, "
+                    "measured with timestamp queries.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
@@ -173,6 +186,8 @@ void D3D12CommandProcessor::InitializeShaderStorage(const std::filesystem::path&
                                                     uint32_t title_id, bool blocking) {
   CommandProcessor::InitializeShaderStorage(cache_root, title_id, blocking);
   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
+  render_target_cache_->InitializeInternalPipelineStorage(cache_root / "shaders" / "shareable",
+                                                         title_id);
 }
 
 bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
@@ -190,56 +205,335 @@ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffe
   auto* sample_counts =
       memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(sample_count_addr);
   if (!sample_counts) {
-    DisableHostOcclusionQueries();
     return true;
   }
 
-  auto write_fallback_result = [sample_counts, kQueryFinished]() -> bool {
-    auto fake_sample_count = REXCVAR_GET(query_occlusion_fake_sample_count);
-    if (fake_sample_count < 0) {
-      return true;
-    }
-    bool is_end_via_z_pass =
-        sample_counts->ZPass_A == kQueryFinished || sample_counts->ZPass_B == kQueryFinished;
-    bool is_end_via_z_fail =
-        sample_counts->ZFail_A == kQueryFinished || sample_counts->ZFail_B == kQueryFinished;
-    std::memset(sample_counts, 0, sizeof(xenos::xe_gpu_depth_sample_counts));
-    if (is_end_via_z_pass || is_end_via_z_fail) {
-      sample_counts->ZPass_A = fake_sample_count;
-      sample_counts->Total_A = fake_sample_count;
-    }
-    return true;
-  };
-
-  bool is_end_via_z_pass =
-      sample_counts->ZPass_A == kQueryFinished || sample_counts->ZPass_B == kQueryFinished;
-  bool is_end_via_z_fail =
+  // Direct3D on the Xbox 360 issues a query as two ZPASS_DONE events with
+  // different sample count addresses: the begin one, and the end one, which it
+  // marks with kQueryFinished beforehand. It subtracts the begin counts from
+  // the end counts and waits for the GPU to overwrite the marker. Requiring
+  // one address for both (as before) disabled host queries on the first query,
+  // and every later query reported the fake "visible" count, so Fable II never
+  // culled the world cells hidden behind walls. Now the end structure gets the
+  // host result once the submission has completed, without waiting for the
+  // GPU here; until then the marker tells the guest the result isn't ready.
+  // Port of the Vulkan fix (rexglue-sdk PR #34, commit 007313e).
+  bool is_end =
+      sample_counts->ZPass_A == kQueryFinished || sample_counts->ZPass_B == kQueryFinished ||
       sample_counts->ZFail_A == kQueryFinished || sample_counts->ZFail_B == kQueryFinished;
-  bool is_end = is_end_via_z_pass || is_end_via_z_fail;
+
+  DeliverCompletedOcclusionQueries();
+
+  const uint32_t visible_samples =
+      uint32_t(std::max(REXCVAR_GET(query_occlusion_fake_sample_count), int32_t(1)));
 
   if (!is_end) {
-    if (active_occlusion_query_.valid &&
-        active_occlusion_query_.sample_count_address != sample_count_addr) {
-      DisableHostOcclusionQueries();
-      return write_fallback_result();
+    if (active_occlusion_query_.valid && active_occlusion_query_.measurable &&
+        submission_open_) {
+      // A begin without an end: drop the previous query.
+      deferred_command_list_.D3DEndQuery(occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                                         active_occlusion_query_.host_index);
     }
-    if (!BeginGuestOcclusionQuery(sample_count_addr)) {
-      return write_fallback_result();
+    // The end counts are reported relative to zero.
+    std::memset(sample_counts, 0, sizeof(xenos::xe_gpu_depth_sample_counts));
+    active_occlusion_query_ = {};
+    active_occlusion_query_.valid = true;
+    uint32_t host_index;
+    // Acquire first: it may have to end the submission to free an index.
+    if (!AcquireOcclusionQueryIndex(host_index) || !BeginSubmission(true)) {
+      return true;
     }
+    deferred_command_list_.D3DBeginQuery(occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                                         host_index);
+    active_occlusion_query_.host_index = host_index;
+    active_occlusion_query_.measurable = true;
     return true;
   }
 
-  if (!active_occlusion_query_.valid ||
-      active_occlusion_query_.sample_count_address != sample_count_addr) {
-    DisableHostOcclusionQueries();
-    return write_fallback_result();
+  ActiveOcclusionQuery query = active_occlusion_query_;
+  active_occlusion_query_ = {};
+  if (query.valid && query.measurable && submission_open_) {
+    deferred_command_list_.D3DEndQuery(occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                                       query.host_index);
+    deferred_command_list_.D3DResolveQueryData(
+        occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, query.host_index, 1,
+        occlusion_query_readback_.Get(), sizeof(uint64_t) * query.host_index);
+    occlusion_queries_pending_.push_back(
+        PendingOcclusionQuery{sample_count_addr, query.host_index, submission_current_});
+    return true;
   }
-
-  if (!EndGuestOcclusionQuery(sample_count_addr, sample_counts)) {
-    return write_fallback_result();
-  }
-
+  // Nothing was measured (no begin, or the query couldn't be kept): report the
+  // object as visible.
+  WriteGuestOcclusionResult(sample_counts, visible_samples);
   return true;
+}
+
+void D3D12CommandProcessor::OnWaitTick() {
+  DeliverCompletedOcclusionQueries();
+  if (!latency_frames_.empty()) {
+    GpuTimeCollect();
+  }
+}
+
+bool D3D12CommandProcessor::InitializeGpuTimeResources() {
+  ID3D12Device* device = GetD3D12Provider().GetDevice();
+  ID3D12CommandQueue* queue = GetD3D12Provider().GetDirectQueue();
+  if (!device || !queue || FAILED(queue->GetTimestampFrequency(&gpu_time_frequency_)) ||
+      !gpu_time_frequency_) {
+    return false;
+  }
+  D3D12_QUERY_HEAP_DESC heap_desc = {};
+  heap_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+  heap_desc.Count = kGpuTimeSlotsPerBlock * kGpuTimeBlocks;
+  if (FAILED(device->CreateQueryHeap(&heap_desc, IID_PPV_ARGS(&gpu_time_heap_)))) {
+    return false;
+  }
+  D3D12_RESOURCE_DESC buffer_desc;
+  ui::d3d12::util::FillBufferResourceDesc(
+      buffer_desc, sizeof(uint64_t) * kGpuTimeSlotsPerBlock * kGpuTimeBlocks,
+      D3D12_RESOURCE_FLAG_NONE);
+  if (FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesReadback,
+                                             GetD3D12Provider().GetHeapFlagCreateNotZeroed(),
+                                             &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                             nullptr, IID_PPV_ARGS(&gpu_time_readback_)))) {
+    gpu_time_heap_.Reset();
+    return false;
+  }
+  void* mapping = nullptr;
+  D3D12_RANGE read_range = {0, sizeof(uint64_t) * kGpuTimeSlotsPerBlock * kGpuTimeBlocks};
+  if (FAILED(gpu_time_readback_->Map(0, &read_range, &mapping))) {
+    gpu_time_readback_.Reset();
+    gpu_time_heap_.Reset();
+    return false;
+  }
+  gpu_time_mapping_ = reinterpret_cast<uint64_t*>(mapping);
+  for (auto& categories : gpu_time_block_categories_) {
+    categories.resize(kGpuTimeSlotsPerBlock);
+  }
+  gpu_time_report_start_ = std::chrono::steady_clock::now();
+  REXGPU_WARN("[gpu-time] GPU timing on (timestamp frequency {} Hz)", gpu_time_frequency_);
+  return true;
+}
+
+void D3D12CommandProcessor::ShutdownGpuTimeResources() {
+  if (gpu_time_readback_ && gpu_time_mapping_) {
+    gpu_time_readback_->Unmap(0, nullptr);
+  }
+  gpu_time_mapping_ = nullptr;
+  gpu_time_readback_.Reset();
+  gpu_time_heap_.Reset();
+  gpu_time_active_ = false;
+}
+
+void D3D12CommandProcessor::GpuTimeBeginSubmission() {
+  gpu_time_active_ = false;
+  if (!REXCVAR_GET(d3d12_gpu_time_log)) {
+    return;
+  }
+  if (!gpu_time_heap_) {
+    if (gpu_time_init_attempted_) {
+      return;
+    }
+    gpu_time_init_attempted_ = true;
+    if (!InitializeGpuTimeResources()) {
+      REXGPU_WARN("[gpu-time] could not create the timestamp query resources");
+      return;
+    }
+  }
+  uint32_t block = gpu_time_next_block_;
+  if (gpu_time_block_pending_[block]) {
+    GpuTimeCollect();
+    if (gpu_time_block_pending_[block]) {
+      // Still in flight (8 submissions ago): leave this submission untimed.
+      return;
+    }
+  }
+  gpu_time_block_ = block;
+  gpu_time_used_ = 0;
+  gpu_time_current_ = GpuTimeCategory::kOther;
+  deferred_command_list_.D3DEndQuery(gpu_time_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                     block * kGpuTimeSlotsPerBlock);
+  gpu_time_block_categories_[block][0] = uint8_t(GpuTimeCategory::kOther);
+  gpu_time_used_ = 1;
+  gpu_time_active_ = true;
+}
+
+void D3D12CommandProcessor::MarkGpuTime(GpuTimeCategory category) {
+  if (!gpu_time_active_ || category == gpu_time_current_) {
+    return;
+  }
+  if (gpu_time_used_ >= kGpuTimeSlotsPerBlock - 1) {
+    ++gpu_time_slot_overflows_;
+    return;
+  }
+  uint32_t block = gpu_time_block_;
+  deferred_command_list_.D3DEndQuery(gpu_time_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                     block * kGpuTimeSlotsPerBlock + gpu_time_used_);
+  gpu_time_block_categories_[block][gpu_time_used_] = uint8_t(category);
+  ++gpu_time_used_;
+  gpu_time_current_ = category;
+}
+
+void D3D12CommandProcessor::GpuTimeEndSubmission() {
+  if (!gpu_time_active_) {
+    return;
+  }
+  gpu_time_active_ = false;
+  uint32_t block = gpu_time_block_;
+  uint32_t base = block * kGpuTimeSlotsPerBlock;
+  deferred_command_list_.D3DEndQuery(gpu_time_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                     base + gpu_time_used_);
+  uint32_t count = gpu_time_used_ + 1;
+  deferred_command_list_.D3DResolveQueryData(gpu_time_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                             base, count, gpu_time_readback_.Get(),
+                                             sizeof(uint64_t) * base);
+  gpu_time_block_count_[block] = count;
+  gpu_time_block_submission_[block] = submission_current_;
+  gpu_time_block_pending_[block] = true;
+  gpu_time_next_block_ = (block + 1) % kGpuTimeBlocks;
+}
+
+void D3D12CommandProcessor::GpuTimeCollect() {
+  if (!gpu_time_mapping_) {
+    return;
+  }
+  uint64_t completed = submission_fence_->GetCompletedValue();
+  if (!latency_frames_.empty()) {
+    const uint64_t now_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
+    while (!latency_frames_.empty() && latency_frames_.front().submission <= completed) {
+      const LatencyFrame& frame = latency_frames_.front();
+      if (now_us >= frame.vdswap_us) {
+        double ms = double(now_us - frame.vdswap_us) / 1000.0;
+        latency_gpu_sum_ms_ += ms;
+        latency_gpu_max_ms_ = std::max(latency_gpu_max_ms_, ms);
+        ++latency_gpu_count_;
+      }
+      latency_frames_.pop_front();
+    }
+  }
+  double ms_per_tick = 1000.0 / double(gpu_time_frequency_);
+  for (uint32_t block = 0; block < kGpuTimeBlocks; ++block) {
+    if (!gpu_time_block_pending_[block] || gpu_time_block_submission_[block] > completed) {
+      continue;
+    }
+    const uint64_t* ts = gpu_time_mapping_ + block * kGpuTimeSlotsPerBlock;
+    const uint8_t* categories = gpu_time_block_categories_[block].data();
+    for (uint32_t i = 0; i + 1 < gpu_time_block_count_[block]; ++i) {
+      if (ts[i + 1] >= ts[i]) {
+        gpu_time_ms_[categories[i]] += double(ts[i + 1] - ts[i]) * ms_per_tick;
+      }
+    }
+    gpu_time_block_pending_[block] = false;
+  }
+}
+
+void D3D12CommandProcessor::GpuTimeReportFrame() {
+  if (!gpu_time_mapping_) {
+    return;
+  }
+  ++gpu_time_frames_;
+  GpuTimeCollect();
+  auto now = std::chrono::steady_clock::now();
+  double seconds = std::chrono::duration<double>(now - gpu_time_report_start_).count();
+  if (seconds < 5.0 || !gpu_time_frames_) {
+    return;
+  }
+  double frames = double(gpu_time_frames_);
+  double total = 0.0;
+  for (double ms : gpu_time_ms_) {
+    total += ms;
+  }
+  auto per = [&](GpuTimeCategory c) { return gpu_time_ms_[size_t(c)] / frames; };
+  REXGPU_WARN(
+      "[gpu-time] {:.1f} fps | GPU {:.2f} ms/frame: draws {:.2f}, tessellated {:.2f}, "
+      "memexport {:.2f}, render target update {:.2f}, texture loads {:.2f}, uploads {:.2f}, "
+      "resolves {:.2f}, swap {:.2f}, other {:.2f} | {:.0f} draws, {:.0f} resolves, {:.0f} "
+      "memexport draws skipped, {:.0f} texture loads ({:.0f} skipped), uploads {:.0f} KB "
+      "({:.0f} KB skipped) per frame | render target transfers per frame: {:.0f} through 4x "
+      "views, {:.0f} between layouts, {:.0f} same layout, {:.0f} to depth, {:.0f} skipped, "
+      "{:.0f} tiles, {:.0f} clears forwarded{}",
+      frames / seconds, total / frames, per(GpuTimeCategory::kDraws),
+      per(GpuTimeCategory::kTessellatedDraws), per(GpuTimeCategory::kMemexportDraws),
+      per(GpuTimeCategory::kRenderTargetUpdate), per(GpuTimeCategory::kTextureLoads),
+      per(GpuTimeCategory::kUploads), per(GpuTimeCategory::kResolves),
+      per(GpuTimeCategory::kSwap), per(GpuTimeCategory::kOther),
+      double(gpu_time_draws_) / frames, double(gpu_time_resolves_) / frames,
+      double(gpu_time_memexport_skipped_) / frames,
+      double(texture_cache_->texture_loads_) / frames,
+      double(texture_cache_->texture_loads_skipped_) / frames,
+      double(shared_memory_->upload_bytes_copied_) / 1024.0 / frames,
+      double(shared_memory_->upload_bytes_skipped_) / 1024.0 / frames,
+      double(render_target_cache_->stat_transfers_4x_) / frames,
+      double(render_target_cache_->stat_transfers_mismatch_) / frames,
+      double(render_target_cache_->stat_transfers_same_) / frames,
+      double(render_target_cache_->stat_transfers_to_depth_) / frames,
+      double(render_target_cache_->stat_transfers_skipped_) / frames,
+      double(render_target_cache_->stat_transfer_tiles_) / frames,
+      double(render_target_cache_->stat_clears_forwarded_) / frames,
+      gpu_time_slot_overflows_ ? " (timestamp slots ran out)" : "");
+  {
+    const uint64_t* r = render_target_cache_->stat_resolves_;
+    REXGPU_WARN(
+        "[resolves] per frame: {:.1f} total | sources: 8888 {:.1f}, HDR 2:10:10:10 float {:.1f}, "
+        "depth {:.1f}, other {:.1f}, MSAA {:.1f} | 8888->8888: {:.1f} plain, {:.1f} red/blue "
+        "swapped; one source RT {:.1f}; texture waiting {:.1f}",
+        double(r[0]) / frames, double(r[1]) / frames, double(r[2]) / frames,
+        double(r[3]) / frames, double(r[4]) / frames, double(r[9]) / frames,
+        double(r[5]) / frames, double(r[6]) / frames, double(r[7]) / frames,
+        double(r[8]) / frames);
+    std::fill(std::begin(render_target_cache_->stat_resolves_),
+              std::end(render_target_cache_->stat_resolves_), uint64_t(0));
+  }
+  if (latency_cp_count_) {
+    REXGPU_WARN(
+        "[latency] game frame start -> emulated GPU swap: avg {:.1f} ms, max {:.1f} ms | "
+        "game frame start -> host GPU done: avg {:.1f} ms, max {:.1f} ms",
+        latency_cp_sum_ms_ / double(latency_cp_count_), latency_cp_max_ms_,
+        latency_gpu_count_ ? latency_gpu_sum_ms_ / double(latency_gpu_count_) : 0.0,
+        latency_gpu_max_ms_);
+  }
+  latency_cp_sum_ms_ = latency_cp_max_ms_ = latency_gpu_sum_ms_ = latency_gpu_max_ms_ = 0.0;
+  latency_cp_count_ = latency_gpu_count_ = 0;
+  for (double& ms : gpu_time_ms_) {
+    ms = 0.0;
+  }
+  gpu_time_frames_ = 0;
+  gpu_time_draws_ = 0;
+  gpu_time_resolves_ = 0;
+  gpu_time_slot_overflows_ = 0;
+  gpu_time_memexport_skipped_ = 0;
+  texture_cache_->texture_loads_ = 0;
+  texture_cache_->texture_loads_skipped_ = 0;
+  shared_memory_->upload_bytes_copied_ = 0;
+  shared_memory_->upload_bytes_skipped_ = 0;
+  render_target_cache_->stat_transfers_4x_ = 0;
+  render_target_cache_->stat_transfers_mismatch_ = 0;
+  render_target_cache_->stat_transfers_same_ = 0;
+  render_target_cache_->stat_transfers_to_depth_ = 0;
+  render_target_cache_->stat_transfers_skipped_ = 0;
+  render_target_cache_->stat_transfer_tiles_ = 0;
+  render_target_cache_->stat_clears_forwarded_ = 0;
+  gpu_time_report_start_ = now;
+}
+
+void D3D12CommandProcessor::DeliverCompletedOcclusionQueries() {
+  if (occlusion_queries_pending_.empty() || !occlusion_query_readback_mapping_) {
+    return;
+  }
+  submission_completed_ = submission_fence_->GetCompletedValue();
+  while (!occlusion_queries_pending_.empty()) {
+    const PendingOcclusionQuery& pending = occlusion_queries_pending_.front();
+    if (pending.submission > submission_completed_) {
+      break;
+    }
+    auto* sample_counts =
+        memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(pending.end_address);
+    uint64_t samples = NormalizeOcclusionSamples(occlusion_query_readback_mapping_[pending.host_index]);
+    WriteGuestOcclusionResult(sample_counts, samples);
+    occlusion_queries_pending_.pop_front();
+  }
 }
 
 bool D3D12CommandProcessor::PushTransitionBarrier(ID3D12Resource* resource,
@@ -1711,6 +2005,7 @@ void D3D12CommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
   InvalidateAllVertexBufferResidency();
   ShutdownOcclusionQueryResources();
+  ShutdownGpuTimeResources();
 
   ui::d3d12::util::ReleaseAndNull(readback_buffer_);
   readback_buffer_size_ = 0;
@@ -1993,6 +2288,56 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     REXGPU_ERROR("IssueSwap: BeginSubmission failed");
     return;
   }
+  MarkGpuTime(GpuTimeCategory::kSwap);
+  if (gpu_time_mapping_) {
+    const uint64_t now_us = CpNowUs();
+    const uint64_t frame_us = cp_frame_last_swap_us_ ? now_us - cp_frame_last_swap_us_ : 0;
+    if (frame_us > 40000) {
+      uint64_t accounted = cp_frame_us_[kCpDrawTotal] + cp_frame_us_[kCpResolves] +
+                           cp_frame_us_[kCpSwap];
+      REXGPU_WARN(
+          "[cp-frame] {:.1f} ms between swaps: draws {} ({:.1f} ms; of it pipeline config/"
+          "translation {:.1f} ms, pipeline waits {} ({:.1f} ms), textures {:.1f} ms, render "
+          "targets {:.1f} ms, frame queue wait {:.1f} ms), resolves {} ({:.1f} ms), previous swap "
+          "{:.1f} ms, not in draws/resolves/swap {:.1f} ms | created: {} internal pipelines "
+          "({:.1f} ms), {} render targets ({:.1f} ms)",
+          frame_us / 1000.0, cp_frame_draws_, cp_frame_us_[kCpDrawTotal] / 1000.0,
+          cp_frame_us_[kCpPipelineConfigure] / 1000.0, cp_frame_pipeline_waits_,
+          cp_frame_us_[kCpPipelineWait] / 1000.0, cp_frame_us_[kCpTextures] / 1000.0,
+          cp_frame_us_[kCpRenderTargets] / 1000.0, cp_frame_us_[kCpFrameQueueWait] / 1000.0,
+          cp_frame_resolves_, cp_frame_us_[kCpResolves] / 1000.0, cp_frame_us_[kCpSwap] / 1000.0,
+          frame_us > accounted ? (frame_us - accounted) / 1000.0 : 0.0,
+          render_target_cache_->stat_pipelines_created_,
+          render_target_cache_->stat_pipelines_created_us_ / 1000.0,
+          render_target_cache_->stat_render_targets_created_,
+          render_target_cache_->stat_render_targets_created_us_ / 1000.0);
+    }
+    std::fill(std::begin(cp_frame_us_), std::end(cp_frame_us_), uint64_t(0));
+    cp_frame_pipeline_waits_ = 0;
+    cp_frame_draws_ = 0;
+    cp_frame_resolves_ = 0;
+    cp_frame_last_swap_us_ = now_us;
+    render_target_cache_->stat_pipelines_created_ = 0;
+    render_target_cache_->stat_pipelines_created_us_ = 0;
+    render_target_cache_->stat_render_targets_created_ = 0;
+    render_target_cache_->stat_render_targets_created_us_ = 0;
+  }
+  CpScopedTimer cp_timer_swap(*this, kCpSwap);
+  if (gpu_time_mapping_ && last_swap_guest_time_us_) {
+    const uint64_t now_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
+    if (now_us >= last_swap_guest_time_us_) {
+      double ms = double(now_us - last_swap_guest_time_us_) / 1000.0;
+      latency_cp_sum_ms_ += ms;
+      latency_cp_max_ms_ = std::max(latency_cp_max_ms_, ms);
+      ++latency_cp_count_;
+    }
+    if (latency_frames_.size() < 64) {
+      latency_frames_.push_back(LatencyFrame{submission_current_, last_swap_guest_time_us_});
+    }
+  }
+  GpuTimeReportFrame();
 
   // Obtain the actual swap source texture size (resolution-scaled if it's a
   // resolve destination, or not otherwise).
@@ -2440,6 +2785,8 @@ bool IsDepthClearRectangle(const RegisterFile& regs, const memory::Memory& memor
 bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
                                       IndexBufferInfo* index_buffer_info,
                                       bool major_mode_explicit) {
+  CpScopedTimer cp_timer_draw(*this, kCpDrawTotal);
+  ++cp_frame_draws_;
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -2466,8 +2813,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   // guest their output directly. The draw still runs, only the wait to read the
   // result back is skipped.
   bool memexport_computed_on_cpu = false;
+  uint32_t written_start = 0, written_length = 0;
   {
-    uint32_t written_start = 0, written_length = 0;
     const uint64_t vs_hash = vertex_shader->ucode_data_hash();
     memexport_computed_on_cpu =
         (vs_hash == kFable2TerrainTessShader && REXCVAR_GET(terrain_tess_cpu) &&
@@ -2482,6 +2829,30 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   // Pixel shader analysis.
   bool primitive_polygonal = draw_util::IsPrimitivePolygonal(regs);
   bool is_rasterization_done = draw_util::IsRasterizationPotentiallyDone(regs, primitive_polygonal);
+  // A memexport-only draw whose whole output the CPU has written: running it
+  // would only write the same bytes again. The CPU wrote through the physical
+  // mapping, which doesn't trigger the write watches, so the GPU's copy of the
+  // range is invalidated here instead; the draws that read the output upload
+  // the CPU's result (memexport_skip_cpu_computed, port of the Vulkan change).
+  if (memexport_computed_on_cpu && !is_rasterization_done && written_length &&
+      memexport_used_vertex && REXCVAR_GET(memexport_skip_cpu_computed)) {
+    std::vector<draw_util::MemExportRange> ranges;
+    draw_util::AddMemExportRanges(regs, *vertex_shader, ranges);
+    const uint64_t cpu_end = uint64_t(written_start) + written_length;
+    bool covered = !ranges.empty();
+    for (const draw_util::MemExportRange& range : ranges) {
+      const uint64_t start = uint64_t(range.base_address_dwords) << 2;
+      if (start < written_start || start + range.size_bytes > cpu_end) {
+        covered = false;
+        break;
+      }
+    }
+    if (covered) {
+      shared_memory_->MemoryInvalidationCallback(written_start, written_length, true);
+      ++gpu_time_memexport_skipped_;
+      return true;
+    }
+  }
   if (surface_pitch_is_zero && is_rasterization_done) {
     // Doesn't actually draw.
     // Unlikely that zero would even really be legal though.
@@ -2551,8 +2922,21 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   render_target_cache_->SetDepthOverwrittenByNextUpdate(
       REXCVAR_GET(skip_depth_clear_transfers) && REXCVAR_GET(execute_unclipped_draw_vs_on_cpu) &&
       IsDepthClearRectangle(regs, *memory_, *vertex_shader));
-  if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
-                                    normalized_color_mask, *vertex_shader)) {
+  MarkGpuTime(GpuTimeCategory::kRenderTargetUpdate);
+  // A Direct3D 9 clear drawn through a 4x view of EDRAM: applied straight to
+  // the render targets holding that memory, without the draw.
+  if (render_target_cache_->TryForwardClearThrough4xView(*memory_, *vertex_shader, pixel_shader,
+                                                         normalized_depth_control,
+                                                         normalized_color_mask)) {
+    return true;
+  }
+  bool render_targets_updated;
+  {
+    CpScopedTimer cp_timer(*this, kCpRenderTargets);
+    render_targets_updated = render_target_cache_->Update(
+        is_rasterization_done, normalized_depth_control, normalized_color_mask, *vertex_shader);
+  }
+  if (!render_targets_updated) {
     return false;
   }
 
@@ -2579,10 +2963,15 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   }
   void* pipeline_handle;
   ID3D12RootSignature* root_signature;
-  if (!pipeline_cache_->ConfigurePipeline(
-          vertex_shader_translation, pixel_shader_translation, primitive_processing_result,
-          normalized_depth_control, normalized_color_mask, bound_depth_and_color_render_target_bits,
-          bound_depth_and_color_render_target_formats, &pipeline_handle, &root_signature)) {
+  bool pipeline_configured;
+  {
+    CpScopedTimer cp_timer(*this, kCpPipelineConfigure);
+    pipeline_configured = pipeline_cache_->ConfigurePipeline(
+        vertex_shader_translation, pixel_shader_translation, primitive_processing_result,
+        normalized_depth_control, normalized_color_mask, bound_depth_and_color_render_target_bits,
+        bound_depth_and_color_render_target_formats, &pipeline_handle, &root_signature);
+  }
+  if (!pipeline_configured) {
     return false;
   }
   if (REXCVAR_GET(async_shader_compilation) &&
@@ -2590,10 +2979,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     // Skipping the draw leaves objects missing for that frame and corrupts any
     // texture rendered by the skipped pass, so wait for the pipeline instead.
     // Only the first use of a pipeline can stall, as without async compilation.
-    if (!REXCVAR_GET(async_pipeline_wait) ||
-        !pipeline_cache_->WaitForPipeline(
-            pipeline_handle,
-            uint32_t(std::max(100, REXCVAR_GET(async_pipeline_wait_timeout_ms))))) {
+    bool pipeline_ready = false;
+    if (REXCVAR_GET(async_pipeline_wait)) {
+      CpScopedTimer cp_timer(*this, kCpPipelineWait);
+      ++cp_frame_pipeline_waits_;
+      pipeline_ready = pipeline_cache_->WaitForPipeline(
+          pipeline_handle, uint32_t(std::max(100, REXCVAR_GET(async_pipeline_wait_timeout_ms))));
+    }
+    if (!pipeline_ready) {
       return true;
     }
   }
@@ -2602,7 +2995,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   uint32_t used_texture_mask =
       vertex_shader->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
-  texture_cache_->RequestTextures(used_texture_mask);
+  MarkGpuTime(GpuTimeCategory::kTextureLoads);
+  {
+    CpScopedTimer cp_timer(*this, kCpTextures);
+    texture_cache_->RequestTextures(used_texture_mask);
+  }
+  MarkGpuTime(GpuTimeCategory::kUploads);
 
   // Bind the pipeline after configuring it and doing everything that may bind
   // other pipelines.
@@ -2811,6 +3209,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   }
   SetPrimitiveTopology(primitive_topology);
   // Must not call anything that may change the primitive topology from now on!
+
+  MarkGpuTime(memexport_used ? GpuTimeCategory::kMemexportDraws
+              : primitive_processing_result.IsTessellated()
+                  ? GpuTimeCategory::kTessellatedDraws
+                  : GpuTimeCategory::kDraws);
+  ++gpu_time_draws_;
 
   // Draw.
   if (primitive_processing_result.index_buffer_type ==
@@ -3084,6 +3488,10 @@ bool D3D12CommandProcessor::IssueCopy() {
   if (!BeginSubmission(true)) {
     return false;
   }
+  MarkGpuTime(GpuTimeCategory::kResolves);
+  ++gpu_time_resolves_;
+  CpScopedTimer cp_timer_resolve(*this, kCpResolves);
+  ++cp_frame_resolves_;
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
   if (readback_mode == ReadbackResolveMode::kDisabled &&
       !ShouldForceReadbackResolve(register_file_->values[XE_GPU_REG_RB_COPY_DEST_BASE])) {
@@ -3489,8 +3897,12 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
   // Check the fence - needed for all kinds of submissions (to reclaim transient
   // resources early) and specifically for frames (not to queue too many), and
   // await the availability of the current frame.
-  CheckSubmissionFence(is_opening_frame ? closed_frame_submissions_[frame_current_ % kQueueFrames]
-                                        : 0);
+  {
+    CpScopedTimer cp_timer(*this, kCpFrameQueueWait);
+    CheckSubmissionFence(is_opening_frame
+                             ? closed_frame_submissions_[frame_current_ % kQueueFrames]
+                             : 0);
+  }
   // TODO(Triang3l): If failed to await (completed submission < awaited frame
   // submission), do something like dropping the draw command that wanted to
   // open the frame.
@@ -3539,6 +3951,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     primitive_processor_->BeginSubmission();
 
     texture_cache_->BeginSubmission(submission_current_);
+
+    GpuTimeBeginSubmission();
   }
 
   if (is_opening_frame) {
@@ -3614,11 +4028,16 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
   if (submission_open_) {
     assert_false(scratch_buffer_used_);
 
-    if (active_occlusion_query_.valid && occlusion_query_heap_) {
+    if (active_occlusion_query_.valid && active_occlusion_query_.measurable &&
+        occlusion_query_heap_) {
+      // A query can't span command lists: close it, and the guest's end will
+      // report the object as visible.
       deferred_command_list_.D3DEndQuery(occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
                                          active_occlusion_query_.host_index);
-      active_occlusion_query_ = {};
+      active_occlusion_query_.measurable = false;
     }
+
+    GpuTimeEndSubmission();
 
     pipeline_cache_->EndSubmission();
 
@@ -5016,6 +5435,7 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
 
 bool D3D12CommandProcessor::InitializeOcclusionQueryResources() {
   active_occlusion_query_ = {};
+  occlusion_queries_pending_.clear();
   occlusion_query_cursor_ = 0;
   occlusion_query_resources_available_ = false;
   occlusion_query_heap_.Reset();
@@ -5082,12 +5502,25 @@ bool D3D12CommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out)
   if (occlusion_query_cursor_ >= kMaxOcclusionQueries) {
     occlusion_query_cursor_ = 0;
   }
+  // Indices are handed out in order and results are delivered in order, so the
+  // only pending query that can still own this index is the oldest one. Its
+  // readback slot would be overwritten: wait for it (rare, 8192 queries ago).
+  if (!occlusion_queries_pending_.empty() &&
+      occlusion_queries_pending_.front().host_index == occlusion_query_cursor_) {
+    CheckSubmissionFence(occlusion_queries_pending_.front().submission);
+    DeliverCompletedOcclusionQueries();
+    if (!occlusion_queries_pending_.empty() &&
+        occlusion_queries_pending_.front().host_index == occlusion_query_cursor_) {
+      return false;
+    }
+  }
   host_index_out = occlusion_query_cursor_++;
   return true;
 }
 
 void D3D12CommandProcessor::DisableHostOcclusionQueries() {
-  if (active_occlusion_query_.valid && occlusion_query_heap_) {
+  if (active_occlusion_query_.valid && active_occlusion_query_.measurable &&
+      occlusion_query_heap_) {
     uint32_t host_index = active_occlusion_query_.host_index;
     // Clear before EndSubmission to prevent the EndSubmission safety net from issuing a second
     // EndQuery for the same index.
@@ -5100,74 +5533,9 @@ void D3D12CommandProcessor::DisableHostOcclusionQueries() {
   } else {
     active_occlusion_query_ = {};
   }
+  occlusion_queries_pending_.clear();
   occlusion_query_cursor_ = 0;
   occlusion_query_resources_available_ = false;
-}
-
-bool D3D12CommandProcessor::BeginGuestOcclusionQuery(uint32_t sample_count_address) {
-  if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_) {
-    return false;
-  }
-  if (active_occlusion_query_.valid) {
-    REXGPU_WARN(
-        "D3D12CommandProcessor: Occlusion query begin issued while another query is active");
-    DisableHostOcclusionQueries();
-    return false;
-  }
-
-  uint32_t host_index = 0;
-  if (!AcquireOcclusionQueryIndex(host_index)) {
-    return false;
-  }
-  if (!BeginSubmission(true)) {
-    return false;
-  }
-
-  deferred_command_list_.D3DBeginQuery(occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
-                                       host_index);
-  active_occlusion_query_.sample_count_address = sample_count_address;
-  active_occlusion_query_.host_index = host_index;
-  active_occlusion_query_.valid = true;
-  return true;
-}
-
-bool D3D12CommandProcessor::EndGuestOcclusionQuery(
-    uint32_t sample_count_address, xenos::xe_gpu_depth_sample_counts* sample_counts) {
-  if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_ ||
-      !active_occlusion_query_.valid || !occlusion_query_heap_ || !occlusion_query_readback_) {
-    return false;
-  }
-
-  uint32_t host_index = active_occlusion_query_.host_index;
-  active_occlusion_query_ = {};
-
-  if (!BeginSubmission(true)) {
-    return false;
-  }
-
-  deferred_command_list_.D3DEndQuery(occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
-                                     host_index);
-  deferred_command_list_.D3DResolveQueryData(
-      occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, host_index, 1,
-      occlusion_query_readback_.Get(), sizeof(uint64_t) * host_index);
-
-  if (!EndSubmission(false)) {
-    return false;
-  }
-
-  uint64_t query_submission = submission_current_ ? submission_current_ - 1 : 0;
-  CheckSubmissionFence(query_submission);
-  if (submission_completed_ < query_submission) {
-    return false;
-  }
-  if (!occlusion_query_readback_mapping_) {
-    return false;
-  }
-
-  uint64_t samples = occlusion_query_readback_mapping_[host_index];
-  samples = NormalizeOcclusionSamples(samples);
-  WriteGuestOcclusionResult(sample_counts, samples);
-  return true;
 }
 
 uint64_t D3D12CommandProcessor::NormalizeOcclusionSamples(uint64_t samples) const {

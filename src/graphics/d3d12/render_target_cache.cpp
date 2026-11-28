@@ -11,6 +11,9 @@
 
 #include "thirdparty/dxbc/DXBCChecksum.h"
 
+#include <rex/filesystem.h>
+#include <cstdio>
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -46,6 +49,28 @@ REXCVAR_DEFINE_STRING(render_target_path_d3d12, "", "GPU/D3D12",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(native_stencil_value_output, true, "GPU", "Enable native stencil value output");
+
+REXCVAR_DEFINE_BOOL(rt_pipeline_prewarm, false, "GPU/D3D12",
+                    "Record the render target cache's internal pipelines (EDRAM transfers, "
+                    "dumps, direct resolves) in the shader storage and create the recorded "
+                    "ones when the game starts, instead of on first use (a freeze in the "
+                    "first frame that needs them).")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(edram_forward_4x_clears, false, "GPU/D3D12",
+                    "Apply Direct3D 9 clears, which Xbox 360 games draw through a 4x "
+                    "multisampled view of the surface's EDRAM memory, straight to the host "
+                    "render target that holds that memory, instead of drawing them to a render "
+                    "target for the view and copying the result back.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(edram_skip_layout_mismatch_transfers, false, "GPU/D3D12",
+                    "Don't copy EDRAM contents between two host render targets that lay the "
+                    "same EDRAM memory out differently (different pitch, sample count or bytes "
+                    "per pixel): the pixels would arrive scrambled, so a game can only be "
+                    "reusing the memory. Copies to and from 4x views (Direct3D 9 clears) are "
+                    "kept.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::d3d12 {
 
@@ -959,7 +984,191 @@ bool D3D12RenderTargetCache::Initialize() {
   return true;
 }
 
+namespace {
+uint64_t RtCacheNowUs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
+}
+// One record per created internal pipeline.
+struct InternalPipelineRecord {
+  uint32_t type;
+  uint32_t version;
+  uint64_t key;
+};
+constexpr uint32_t kInternalPipelineRecordVersion = 1;
+}  // namespace
+
+RenderTargetCache::RenderTarget* D3D12RenderTargetCache::CreateRenderTarget(RenderTargetKey key) {
+  const uint64_t start = RtCacheNowUs();
+  RenderTarget* render_target = CreateRenderTargetImpl(key);
+  stat_render_targets_created_us_ += RtCacheNowUs() - start;
+  ++stat_render_targets_created_;
+  if (render_target) {
+    RecordInternalPipeline(InternalPipelineType::kRenderTarget, key.key);
+  }
+  return render_target;
+}
+
+ID3D12PipelineState* const* D3D12RenderTargetCache::GetOrCreateTransferPipelines(
+    TransferShaderKey key) {
+  const TransferModeInfo& mode = kTransferModes[size_t(key.mode)];
+  const bool exists = mode.output == TransferOutput::kStencilBit
+                          ? transfer_stencil_bit_pipelines_.count(key) != 0
+                          : transfer_pipelines_.count(key) != 0;
+  if (exists) {
+    return GetOrCreateTransferPipelinesImpl(key);
+  }
+  const uint64_t start = RtCacheNowUs();
+  ID3D12PipelineState* const* pipelines = GetOrCreateTransferPipelinesImpl(key);
+  stat_pipelines_created_us_ += RtCacheNowUs() - start;
+  ++stat_pipelines_created_;
+  if (pipelines) {
+    RecordInternalPipeline(InternalPipelineType::kTransfer, key.key);
+  }
+  return pipelines;
+}
+
+ID3D12PipelineState* D3D12RenderTargetCache::GetOrCreateDumpPipeline(DumpPipelineKey key) {
+  if (dump_pipelines_.count(key)) {
+    return GetOrCreateDumpPipelineImpl(key);
+  }
+  const uint64_t start = RtCacheNowUs();
+  ID3D12PipelineState* pipeline = GetOrCreateDumpPipelineImpl(key);
+  stat_pipelines_created_us_ += RtCacheNowUs() - start;
+  ++stat_pipelines_created_;
+  if (pipeline) {
+    RecordInternalPipeline(InternalPipelineType::kDump, key.key);
+  }
+  return pipeline;
+}
+
+ID3D12PipelineState* D3D12RenderTargetCache::GetOrCreateDirectResolvePipeline(
+    DirectResolvePipelineKey key) {
+  if (direct_resolve_pipelines_.count(key)) {
+    return GetOrCreateDirectResolvePipelineImpl(key);
+  }
+  const uint64_t start = RtCacheNowUs();
+  ID3D12PipelineState* pipeline = GetOrCreateDirectResolvePipelineImpl(key);
+  stat_pipelines_created_us_ += RtCacheNowUs() - start;
+  ++stat_pipelines_created_;
+  if (pipeline) {
+    RecordInternalPipeline(InternalPipelineType::kDirectResolve, key.packed());
+  }
+  return pipeline;
+}
+
+void D3D12RenderTargetCache::RecordInternalPipeline(InternalPipelineType type, uint64_t key) {
+  if (!internal_pipeline_storage_file_ || internal_pipelines_prewarming_) {
+    return;
+  }
+  InternalPipelineRecord record;
+  record.type = uint32_t(type);
+  record.version = kInternalPipelineRecordVersion;
+  record.key = key;
+  std::fwrite(&record, sizeof(record), 1, internal_pipeline_storage_file_);
+  std::fflush(internal_pipeline_storage_file_);
+}
+
+void D3D12RenderTargetCache::InitializeInternalPipelineStorage(
+    const std::filesystem::path& storage_dir, uint32_t title_id) {
+  ShutdownInternalPipelineStorage();
+  if (!REXCVAR_GET(rt_pipeline_prewarm) || GetPath() != Path::kHostRenderTargets) {
+    return;
+  }
+  const std::filesystem::path path =
+      storage_dir / fmt::format("{:08X}.rtp.d3d12.bin", title_id);
+  // Create the recorded pipelines (each key once).
+  uint32_t prewarmed = 0;
+  const uint64_t start = RtCacheNowUs();
+  if (std::FILE* file = rex::filesystem::OpenFile(path, "rb")) {
+    std::vector<InternalPipelineRecord> records;
+    InternalPipelineRecord record;
+    while (std::fread(&record, sizeof(record), 1, file) == 1) {
+      if (record.version == kInternalPipelineRecordVersion) {
+        records.push_back(record);
+      }
+    }
+    std::fclose(file);
+    // Each record once (a key can be recorded again in a later session if the
+    // prewarm of the earlier record failed).
+    std::vector<InternalPipelineRecord> unique_records;
+    for (const InternalPipelineRecord& r : records) {
+      bool seen = false;
+      for (const InternalPipelineRecord& u : unique_records) {
+        seen |= u.type == r.type && u.key == r.key;
+      }
+      if (!seen) {
+        unique_records.push_back(r);
+      }
+    }
+    records.swap(unique_records);
+    internal_pipelines_prewarming_ = true;
+    uint32_t prewarmed_render_targets = 0;
+    for (const InternalPipelineRecord& r : records) {
+      if (InternalPipelineType(r.type) == InternalPipelineType::kRenderTarget) {
+        RenderTargetKey key;
+        key.key = uint32_t(r.key);
+        if (!key.IsEmpty() && GetOrCreateRenderTargetForPrewarm(key)) {
+          ++prewarmed_render_targets;
+        }
+      }
+    }
+    if (prewarmed_render_targets) {
+      REXGPU_WARN("[rt-prewarm] {} render targets created up front", prewarmed_render_targets);
+    }
+    for (const InternalPipelineRecord& r : records) {
+      switch (InternalPipelineType(r.type)) {
+        case InternalPipelineType::kTransfer: {
+          TransferShaderKey key;
+          key.key = uint32_t(r.key);
+          if (size_t(key.mode) < size_t(TransferMode::kCount) &&
+              GetOrCreateTransferPipelines(key)) {
+            ++prewarmed;
+          }
+        } break;
+        case InternalPipelineType::kDump: {
+          DumpPipelineKey key;
+          key.key = uint32_t(r.key);
+          if (GetOrCreateDumpPipeline(key)) {
+            ++prewarmed;
+          }
+        } break;
+        case InternalPipelineType::kDirectResolve: {
+          DirectResolvePipelineKey key;
+          key.dump_pipeline_key.key = uint32_t(r.key);
+          key.copy_shader = draw_util::ResolveCopyShaderIndex((r.key >> 32) & 0xFF);
+          key.draw_resolution_scaled = ((r.key >> 40) & 1) != 0;
+          if (size_t(key.copy_shader) < size_t(draw_util::ResolveCopyShaderIndex::kCount) &&
+              key.draw_resolution_scaled == IsDrawResolutionScaled() &&
+              GetOrCreateDirectResolvePipeline(key)) {
+            ++prewarmed;
+          }
+        } break;
+        default:
+          break;
+      }
+    }
+    internal_pipelines_prewarming_ = false;
+  }
+  stat_pipelines_created_ = 0;
+  stat_pipelines_created_us_ = 0;
+  stat_render_targets_created_ = 0;
+  stat_render_targets_created_us_ = 0;
+  REXGPU_WARN("[rt-prewarm] {} internal render target pipelines created up front in {:.1f} ms",
+              prewarmed, (RtCacheNowUs() - start) / 1000.0);
+  internal_pipeline_storage_file_ = rex::filesystem::OpenFile(path, "ab");
+}
+
+void D3D12RenderTargetCache::ShutdownInternalPipelineStorage() {
+  if (internal_pipeline_storage_file_) {
+    std::fclose(internal_pipeline_storage_file_);
+    internal_pipeline_storage_file_ = nullptr;
+  }
+}
+
 void D3D12RenderTargetCache::Shutdown(bool from_destructor) {
+  ShutdownInternalPipelineStorage();
   ui::d3d12::util::ReleaseAndNull(resolve_rov_clear_64bpp_pipeline_);
   ui::d3d12::util::ReleaseAndNull(resolve_rov_clear_32bpp_pipeline_);
   ui::d3d12::util::ReleaseAndNull(resolve_rov_clear_root_signature_);
@@ -1071,6 +1280,58 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
         // Slot 0 is depth, and the draw replaces it, so its old contents are not needed.
         const_cast<std::vector<Transfer>*>(last_update_transfers())[0].clear();
       }
+      {
+        // Transfers between render targets with different EDRAM layouts carry
+        // no usable picture (the pixels would arrive scrambled, so the game can
+        // only be reusing the memory). Copies to and from 4x views, which
+        // Direct3D 9 clears through, are kept. Port of the Vulkan change in
+        // rexglue-sdk PR #34 (edram_skip_layout_mismatch_transfers).
+        const bool skip_layout_mismatch = REXCVAR_GET(edram_skip_layout_mismatch_transfers);
+        auto* transfers = const_cast<std::vector<Transfer>*>(last_update_transfers());
+        for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+          RenderTarget* dest = depth_and_color_render_targets[i];
+          if (!dest || transfers[i].empty()) {
+            continue;
+          }
+          const RenderTargetKey dest_key = dest->key();
+          size_t kept = 0;
+          for (size_t t = 0; t < transfers[i].size(); ++t) {
+            const Transfer& transfer = transfers[i][t];
+            const RenderTargetKey source_key =
+                transfer.source ? transfer.source->key() : RenderTargetKey();
+            const bool layout_mismatch =
+                transfer.source &&
+                (source_key.pitch_tiles_at_32bpp != dest_key.pitch_tiles_at_32bpp ||
+                 source_key.msaa_samples != dest_key.msaa_samples ||
+                 source_key.Is64bpp() != dest_key.Is64bpp());
+            const bool clear_alias =
+                transfer.source && (source_key.msaa_samples == xenos::MsaaSamples::k4X ||
+                                    dest_key.msaa_samples == xenos::MsaaSamples::k4X);
+            const bool skip = skip_layout_mismatch && layout_mismatch && !clear_alias;
+            const uint32_t tiles = transfer.end_tiles - transfer.start_tiles;
+            if (skip) {
+              ++stat_transfers_skipped_;
+            } else {
+              if (clear_alias) {
+                ++stat_transfers_4x_;
+              } else if (layout_mismatch) {
+                ++stat_transfers_mismatch_;
+              } else {
+                ++stat_transfers_same_;
+              }
+              stat_transfer_tiles_ += tiles;
+              if (i == 0) {
+                ++stat_transfers_to_depth_;
+              }
+              if (kept != t) {
+                transfers[i][kept] = transfer;
+              }
+              ++kept;
+            }
+          }
+          transfers[i].erase(transfers[i].begin() + kept, transfers[i].end());
+        }
+      }
       PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
                                        depth_and_color_render_targets, last_update_transfers());
       SetCommandListRenderTargets(depth_and_color_render_targets);
@@ -1090,6 +1351,274 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
       assert_unhandled_case(GetPath());
       return false;
   }
+  return true;
+}
+
+bool D3D12RenderTargetCache::TryForwardClearThrough4xView(
+    const memory::Memory& memory, const Shader& vertex_shader, const Shader* pixel_shader,
+    reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask) {
+  // The vertex and pixel shaders of the Direct3D 9 clear in Fable II: position
+  // and color straight from the vertex buffer (three floats, then four).
+  constexpr uint64_t kClearVertexShader = UINT64_C(0x1E6883FCCDE1F688);
+  constexpr uint64_t kClearPixelShader = UINT64_C(0xA4A965C189287B99);
+  if (GetPath() != Path::kHostRenderTargets || IsDrawResolutionScaled() ||
+      !REXCVAR_GET(edram_forward_4x_clears) ||
+      vertex_shader.ucode_data_hash() != kClearVertexShader ||
+      (pixel_shader && pixel_shader->ucode_data_hash() != kClearPixelShader)) {
+    return false;
+  }
+  // Why a clear stays a draw, in the frame dump (the line of the check).
+  auto reject = [&](int line) {
+    (void)line;
+    return false;
+  };
+  const RegisterFile& regs = register_file();
+  const auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  const auto draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+  if (rb_surface_info.msaa_samples != xenos::MsaaSamples::k4X ||
+      draw_initiator.prim_type != xenos::PrimitiveType::kRectangleList ||
+      draw_initiator.source_select != xenos::SourceSelect::kAutoIndex ||
+      draw_initiator.num_indices != 3) {
+    return reject(__LINE__);
+  }
+  // (In the depth-only EDRAM mode there is no pixel shader, and so no color
+  // written.)
+  const xenos::EdramMode edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
+  if (edram_mode != xenos::EdramMode::kColorDepth && edram_mode != xenos::EdramMode::kDepthOnly) {
+    return reject(__LINE__);
+  }
+  // Positions must be window coordinates already, with nothing able to reject
+  // a pixel or a sample.
+  const auto vte_cntl = regs.Get<reg::PA_CL_VTE_CNTL>();
+  if (vte_cntl.vport_x_scale_ena || vte_cntl.vport_x_offset_ena || vte_cntl.vport_y_scale_ena ||
+      vte_cntl.vport_y_offset_ena || vte_cntl.vport_z_scale_ena || vte_cntl.vport_z_offset_ena) {
+    return reject(__LINE__);
+  }
+  const auto window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
+  if (window_offset.window_x_offset || window_offset.window_y_offset) {
+    return reject(__LINE__);
+  }
+  const auto mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  if (mode_cntl.cull_front || mode_cntl.cull_back ||
+      mode_cntl.poly_mode == xenos::PolygonModeEnable::kDualMode) {
+    return reject(__LINE__);
+  }
+  if ((regs[XE_GPU_REG_PA_SC_AA_MASK] & 0xF) != 0xF) {
+    return reject(__LINE__);
+  }
+  // (Alpha test and alpha to coverage need a pixel shader's alpha; without
+  // one - depth and stencil only - they don't apply.)
+  const auto rb_colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
+  if (pixel_shader && ((rb_colorcontrol.alpha_test_enable &&
+                        rb_colorcontrol.alpha_func != xenos::CompareFunction::kAlways) ||
+                       rb_colorcontrol.alpha_to_mask_enable)) {
+    return reject(__LINE__);
+  }
+
+  // What the clear writes.
+  const reg::RB_DEPTHCONTROL depth_control = normalized_depth_control;
+  bool writes_depth = false;
+  if (depth_control.z_enable || depth_control.stencil_enable) {
+    // Only depth and stencil replaced together (the host clears both).
+    if (!depth_control.z_enable || !depth_control.z_write_enable ||
+        depth_control.zfunc != xenos::CompareFunction::kAlways || !depth_control.stencil_enable ||
+        depth_control.stencilfunc != xenos::CompareFunction::kAlways ||
+        depth_control.stencilzpass != xenos::StencilOp::kReplace ||
+        regs.Get<reg::RB_STENCILREFMASK>().stencilwritemask != 0xFF) {
+      return reject(__LINE__);
+    }
+    writes_depth = true;
+  }
+  bool writes_color = false;
+  if (pixel_shader && (normalized_color_mask & 0xF)) {
+    if ((normalized_color_mask & ~uint32_t(0xF)) || (normalized_color_mask & 0xF) != 0xF) {
+      return reject(__LINE__);
+    }
+    const auto blend_control =
+        regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[0]);
+    if (blend_control.color_srcblend != xenos::BlendFactor::kOne ||
+        blend_control.color_destblend != xenos::BlendFactor::kZero ||
+        blend_control.color_comb_fcn != xenos::BlendOp::kAdd ||
+        blend_control.alpha_srcblend != xenos::BlendFactor::kOne ||
+        blend_control.alpha_destblend != xenos::BlendFactor::kZero ||
+        blend_control.alpha_comb_fcn != xenos::BlendOp::kAdd) {
+      return reject(__LINE__);
+    }
+    writes_color = true;
+  }
+  if (!writes_depth && !writes_color) {
+    return reject(__LINE__);
+  }
+
+  // The rectangle, depth and color, from the three vertices.
+  const auto& bindings = vertex_shader.vertex_bindings();
+  if (bindings.size() != 1 || bindings[0].stride_words != 7) {
+    return reject(__LINE__);
+  }
+  const xenos::xe_gpu_vertex_fetch_t fetch = regs.GetVertexFetch(bindings[0].fetch_constant);
+  const uint32_t first_vertex = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
+  if (fetch.endian != xenos::Endian::k8in32 ||
+      uint64_t(first_vertex + 3) * 7 > uint64_t(fetch.size)) {
+    return reject(__LINE__);
+  }
+  const uint8_t* vertices = memory.TranslatePhysical<const uint8_t*>(fetch.address << 2);
+  if (!vertices) {
+    return reject(__LINE__);
+  }
+  float values[3][7];
+  for (uint32_t i = 0; i < 3; ++i) {
+    for (uint32_t j = 0; j < 7; ++j) {
+      uint32_t raw;
+      std::memcpy(&raw, vertices + (size_t(first_vertex + i) * 7 + j) * 4, sizeof(raw));
+      raw = rex::byte_swap(raw);
+      std::memcpy(&values[i][j], &raw, sizeof(raw));
+    }
+  }
+  for (uint32_t i = 1; i < 3; ++i) {
+    // One depth and one color for the whole rectangle.
+    if (std::memcmp(&values[i][2], &values[0][2], sizeof(float) * 5)) {
+      return reject(__LINE__);
+    }
+  }
+  float min_x = values[0][0], max_x = values[0][0], min_y = values[0][1], max_y = values[0][1];
+  for (uint32_t i = 1; i < 3; ++i) {
+    min_x = std::min(min_x, values[i][0]);
+    max_x = std::max(max_x, values[i][0]);
+    min_y = std::min(min_y, values[i][1]);
+    max_y = std::max(max_y, values[i][1]);
+  }
+  for (uint32_t i = 0; i < 3; ++i) {
+    // Axis-aligned: every vertex in a corner.
+    if ((values[i][0] != min_x && values[i][0] != max_x) ||
+        (values[i][1] != min_y && values[i][1] != max_y)) {
+      return reject(__LINE__);
+    }
+  }
+  // Pixels whose centers are inside (pixel centers at .0 need the half-pixel
+  // offset), within the scissor. The edges must be on pixel boundaries, or
+  // only some of the four samples of the edge pixels would be covered.
+  const float pixel_offset =
+      regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero ? 0.5f : 0.0f;
+  const float edges[4] = {min_x + pixel_offset, min_y + pixel_offset, max_x + pixel_offset,
+                          max_y + pixel_offset};
+  int32_t rect[4];
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (!(edges[i] > -16384.0f && edges[i] < 16384.0f)) {
+      return reject(__LINE__);
+    }
+    const float rounded = std::round(edges[i]);
+    if (std::fabs(edges[i] - rounded) > 1.0f / 64.0f) {
+      return reject(__LINE__);
+    }
+    rect[i] = int32_t(rounded);
+  }
+  draw_util::Scissor scissor;
+  draw_util::GetScissor(regs, scissor);
+  rect[0] = std::max(rect[0], int32_t(scissor.offset[0]));
+  rect[1] = std::max(rect[1], int32_t(scissor.offset[1]));
+  rect[2] = std::min(rect[2], int32_t(scissor.offset[0] + scissor.extent[0]));
+  rect[3] = std::min(rect[3], int32_t(scissor.offset[1] + scissor.extent[1]));
+  if (rect[0] >= rect[2] || rect[1] >= rect[3]) {
+    // Clears nothing.
+    return reject(__LINE__);
+  }
+  // Written depth saturates as the guest stores it (unorm24 to [0, 1], 20e4
+  // to [0, 2) in Float32To20e4); NaN as 0.
+  float depth = values[0][2];
+  if (!(depth >= 0.0f)) {
+    depth = 0.0f;
+  }
+  if (regs.Get<reg::RB_DEPTH_INFO>().depth_format == xenos::DepthRenderTargetFormat::kD24S8) {
+    depth = std::min(depth, 1.0f);
+  }
+
+  // The render targets holding the memory under the views.
+  const uint32_t view_pitch_tiles =
+      ((rb_surface_info.surface_pitch << 1) + (xenos::kEdramTileWidthSamples - 1)) /
+      xenos::kEdramTileWidthSamples;
+  struct Target {
+    RenderTargetKey key;
+    Transfer::Rectangle rectangle;
+    uint64_t clear_value;
+  };
+  Target targets[2];
+  uint32_t target_count = 0;
+  if (writes_depth) {
+    const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
+    Target& target = targets[target_count];
+    if (!FindClearThrough4xViewTarget(depth_info.depth_base, view_pitch_tiles, uint32_t(rect[0]),
+                                      uint32_t(rect[1]), uint32_t(rect[2]), uint32_t(rect[3]),
+                                      target.key, target.rectangle, true,
+                                      int32_t(depth_info.depth_format))) {
+      return reject(__LINE__);
+    }
+    // The guest depth and stencil bits: as they are in a depth render target
+    // of the same format, or seen as a 32-bit color (Direct3D 9 clears color
+    // surfaces to some values this way).
+    const uint32_t stencil = regs.Get<reg::RB_STENCILREFMASK>().stencilref;
+    const uint32_t depth_bits =
+        depth_info.depth_format == xenos::DepthRenderTargetFormat::kD24FS8
+            ? xenos::Float32To20e4(depth, true)
+            : uint32_t(depth * float(0xFFFFFF) + 0.5f);
+    target.clear_value = ((depth_bits & 0xFFFFFF) << 8) | stencil;
+    if (target.key.is_depth && target.key.GetDepthFormat() != depth_info.depth_format) {
+      return reject(__LINE__);
+    }
+    ++target_count;
+  }
+  if (writes_color) {
+    const auto color_info = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
+    Target& target = targets[target_count];
+    if (color_info.color_exp_bias ||
+        !FindClearThrough4xViewTarget(color_info.color_base, view_pitch_tiles, uint32_t(rect[0]),
+                                      uint32_t(rect[1]), uint32_t(rect[2]), uint32_t(rect[3]),
+                                      target.key, target.rectangle, false,
+                                      int32_t(GetColorKeyFormat(color_info.color_format))) ||
+        target.key.is_depth || target.key.GetColorFormat() != color_info.color_format) {
+      return reject(__LINE__);
+    }
+    float color[4];
+    for (uint32_t i = 0; i < 4; ++i) {
+      color[i] = values[0][3 + i];
+      if (!(color[i] >= 0.0f)) {
+        color[i] = 0.0f;
+      }
+      color[i] = std::min(color[i], 1.0f);
+    }
+    switch (color_info.color_format) {
+      case xenos::ColorRenderTargetFormat::k_8_8_8_8:
+        target.clear_value = uint32_t(color[0] * 255.0f + 0.5f) |
+                             (uint32_t(color[1] * 255.0f + 0.5f) << 8) |
+                             (uint32_t(color[2] * 255.0f + 0.5f) << 16) |
+                             (uint32_t(color[3] * 255.0f + 0.5f) << 24);
+        break;
+      case xenos::ColorRenderTargetFormat::k_2_10_10_10:
+        target.clear_value = uint32_t(color[0] * 1023.0f + 0.5f) |
+                             (uint32_t(color[1] * 1023.0f + 0.5f) << 10) |
+                             (uint32_t(color[2] * 1023.0f + 0.5f) << 20) |
+                             (uint32_t(color[3] * 3.0f + 0.5f) << 30);
+        break;
+      default:
+        return reject(__LINE__);
+    }
+    ++target_count;
+  }
+  if (target_count == 2 && targets[0].key == targets[1].key) {
+    return reject(__LINE__);
+  }
+
+  // Clear them.
+  for (uint32_t i = 0; i < target_count; ++i) {
+    const Target& target = targets[i];
+    RenderTarget* render_target =
+        TakeOwnershipForClear(target.key, target.rectangle, clear_transfers_[0]);
+    if (!render_target) {
+      continue;
+    }
+    PerformTransfersAndResolveClears(1, &render_target, clear_transfers_, &target.clear_value,
+                                     &target.rectangle);
+  }
+  ++stat_clears_forwarded_;
   return true;
 }
 
@@ -1185,6 +1714,47 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
   }
 
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+
+  if (resolve_info.copy_dest_extent_length) {
+    ++stat_resolves_[0];
+    const bool depth = resolve_info.IsCopyingDepth();
+    const auto src_format = xenos::ColorRenderTargetFormat(resolve_info.color_edram_info.format);
+    if (depth) {
+      ++stat_resolves_[3];
+    } else if (src_format == xenos::ColorRenderTargetFormat::k_8_8_8_8) {
+      ++stat_resolves_[1];
+    } else if (src_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT ||
+               src_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16) {
+      ++stat_resolves_[2];
+    } else {
+      ++stat_resolves_[4];
+    }
+    const draw_util::ResolveEdramInfo edram_info =
+        depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
+    if (edram_info.msaa_samples != xenos::MsaaSamples::k1X) {
+      ++stat_resolves_[9];
+    }
+    if (!depth && src_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
+        resolve_info.copy_dest_info.copy_dest_format == xenos::ColorFormat::k_8_8_8_8) {
+      if (resolve_info.copy_dest_info.copy_dest_swap) {
+        ++stat_resolves_[6];
+      } else {
+        ++stat_resolves_[5];
+      }
+      uint32_t span_base, span_row_length, span_rows, span_pitch;
+      resolve_info.GetCopyEdramTileSpan(span_base, span_row_length, span_rows, span_pitch);
+      GetResolveCopyRectanglesToDump(span_base, span_row_length, span_rows, span_pitch,
+                                     dump_rectangles_);
+      if (dump_rectangles_.size() == 1) {
+        ++stat_resolves_[7];
+        if (texture_cache.CountTexturesAtBasePage(
+                (resolve_info.copy_dest_base & 0x1FFFFFFF) >> 12,
+                xenos::TextureFormat::k_8_8_8_8)) {
+          ++stat_resolves_[8];
+        }
+      }
+    }
+  }
 
   // Copying.
   bool copied = false;
@@ -1555,7 +2125,7 @@ DXGI_FORMAT D3D12RenderTargetCache::GetDepthSRVStencilDXGIFormat(
   }
 }
 
-RenderTargetCache::RenderTarget* D3D12RenderTargetCache::CreateRenderTarget(RenderTargetKey key) {
+RenderTargetCache::RenderTarget* D3D12RenderTargetCache::CreateRenderTargetImpl(RenderTargetKey key) {
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
 
   D3D12_RESOURCE_DESC resource_desc;
@@ -1757,7 +2327,7 @@ void D3D12RenderTargetCache::CommitEdramBufferUAVWrites(
   PixelShaderInterlockFullEdramBarrierPlaced();
 }
 
-ID3D12PipelineState* const* D3D12RenderTargetCache::GetOrCreateTransferPipelines(
+ID3D12PipelineState* const* D3D12RenderTargetCache::GetOrCreateTransferPipelinesImpl(
     TransferShaderKey key) {
   const TransferModeInfo& mode = kTransferModes[size_t(key.mode)];
   bool dest_is_stencil_bit = (mode.output == TransferOutput::kStencilBit);
@@ -4752,7 +5322,7 @@ void D3D12RenderTargetCache::SetCommandListRenderTargets(
   }
 }
 
-ID3D12PipelineState* D3D12RenderTargetCache::GetOrCreateDumpPipeline(DumpPipelineKey key) {
+ID3D12PipelineState* D3D12RenderTargetCache::GetOrCreateDumpPipelineImpl(DumpPipelineKey key) {
   auto pipeline_it = dump_pipelines_.find(key);
   if (pipeline_it != dump_pipelines_.end()) {
     return pipeline_it->second;
@@ -5519,7 +6089,7 @@ ID3D12PipelineState* D3D12RenderTargetCache::GetOrCreateDumpPipeline(DumpPipelin
   return pipeline;
 }
 
-ID3D12PipelineState* D3D12RenderTargetCache::GetOrCreateDirectResolvePipeline(
+ID3D12PipelineState* D3D12RenderTargetCache::GetOrCreateDirectResolvePipelineImpl(
     DirectResolvePipelineKey key) {
   auto pipeline_it = direct_resolve_pipelines_.find(key);
   if (pipeline_it != direct_resolve_pipelines_.end()) {
